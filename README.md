@@ -128,6 +128,23 @@ to have a look at `floodpipeline/extract.py` and change what's needed.
 
 What will probably change with the new GloFAS version are the trigger/alert thresholds. To update the trigger/alert thresholds... [TBI].
 
+### Cosmos DB is returning "Partition key reached maximum size of 20 GB", what do I do?
+
+The Cosmos DB containers are partitioned by country, and discharge/forecast records accumulate forever (every run inserts new records, no deletion). Cosmos DB limits each logical partition to 20 GB, so a country's partition eventually fills up and pipeline runs start failing with this error.
+
+To free up space, archive old records to Azure Blob Storage and delete them from Cosmos DB:
+```
+python data_updates\cleanup_pipeline_data.py --country <country ISO3> --days <integer>
+```
+Run this command from the repository root.
+This archives records older than the retention period (default: 365 days) to blob storage under `<blob_storage_path>/cosmos-archive/<data-type>/<country>/<archive-id>/<data-type>_<country>_<year-month>.json`, and then deletes them from Cosmos DB. Each archive uses a unique folder, so retries do not overwrite existing archives. Deletes are conditional on the archived record version; if a record changes, the batch fails without deleting any of its records. Historical runs using custom date ranges cannot read archived records directly from Cosmos DB.
+
+Records are streamed to disk before upload and deleted in batches after the entire monthly archive is uploaded. Large archives require sufficient local disk space. Uploads use 4 MiB blocks for archives larger than 4 MiB. An upload failure stops cleanup before deletion for that month and leaves the local archive in `data/updates`. Check the connection and retain the existing archives before retrying. Run cleanup periodically to maintain the retention period.
+
+Useful options:
+* `--dry-run`: only count the records that would be deleted, without archiving or deleting anything
+* omit `--country` to clean up all countries
+
 [^1]: The URL and Request Body JSON Schema of the Logic App trigger are visible in `Develooment Tools` > `Logic app deisgner` > `HTTP request trigger`.
 
 
