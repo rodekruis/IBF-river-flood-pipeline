@@ -126,7 +126,12 @@ If you need to change the pipeline's behavior for a specific country, please dis
 GloFAS should update river discharge data in a backward-compatible way, i.e. without changing the data model. If that is not the case, you need 
 to have a look at `floodpipeline/extract.py` and change what's needed.
 
-What will probably change with the new GloFAS version are the trigger/alert thresholds. To update the trigger/alert thresholds... [TBI].
+What will probably change with the new GloFAS version are the trigger/alert thresholds. To update them, set `glofas_threshold_files` in `config/config.yaml` to the file name of the new version on [ECMWF's Auxiliary Data page](https://confluence.ecmwf.int/display/CEMS/Auxiliary+Data) and rerun `add_flood_thresholds.py` for all countries, on the day the forecasts switch.
+
+Until ECMWF published its GloFAS v5 threshold maps, the v5 thresholds were approximated by scaling the v4 thresholds with the v5 / v4 ratio per station, from the NRW v5 analysis (`config/glofas_v5_threshold_ratios.csv`). A station without a ratio gets the country median; an admin division gets the median ratio of its stations, or the country median:
+```
+python data_updates\add_flood_thresholds.py --threshold-ratios config/glofas_v5_threshold_ratios.csv
+```
 
 ### Cosmos DB is returning "Partition key reached maximum size of 20 GB", what do I do?
 
