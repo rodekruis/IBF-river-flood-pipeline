@@ -32,6 +32,8 @@ RETURN_PERIODS = [
     200.0,
     500.0,
 ]
+# Thresholds of areas without a value in the threshold maps; never reached
+NO_THRESHOLD = 1.0e6
 secrets = Secrets()
 settings = Settings("config/config.yaml")
 load = Load(settings=settings, secrets=secrets)
@@ -39,8 +41,16 @@ load = Load(settings=settings, secrets=secrets)
 
 @click.command()
 @click.option("--country", "-c", help="country ISO3", default="all")
-def add_flood_thresholds(country):
+@click.option(
+    "--threshold-ratios",
+    "-r",
+    help="CSV with station_code, return_period, ratio: scale the thresholds of the threshold maps with these "
+    "(e.g. config/glofas_v5_threshold_ratios.csv for v5 until ECMWF publishes its v5 maps)",
+    default=None,
+)
+def add_flood_thresholds(country, threshold_ratios):
     os.makedirs("data/updates", exist_ok=True)
+    ratios = load_threshold_ratios(threshold_ratios) if threshold_ratios else None
 
     if country != "all" and country not in [
         c["name"] for c in settings.get_setting("countries")
@@ -105,7 +115,7 @@ def add_flood_thresholds(country):
                             threshold_value=(
                                 row[f"max_{rp}"]
                                 if not pd.isna(row[f"max_{rp}"])
-                                else 1.0e6
+                                else NO_THRESHOLD
                             ),
                         )
                         for rp in RETURN_PERIODS
@@ -113,14 +123,13 @@ def add_flood_thresholds(country):
                 )
                 ttdus.append(ttdu)
 
-        # save admin division thresholds to cosmos
+        # admin division thresholds are saved after the station-pcode mapping, which scaling by ratios needs
         threshold_data = AdminDataSet(
             country=country_name,
             timestamp=datetime.today(),
             adm_levels=country_settings["admin-levels"],
             data_units=ttdus,
         )
-        load.save_pipeline_data("threshold", threshold_data, replace_country=True)
 
         print(f"Calculating station thresholds for {country_name}")
         # extract thresholds for GloFAS stations based on their coordinates
@@ -261,6 +270,11 @@ def add_flood_thresholds(country):
                         pcodes_stations[ix][adm_level] = pcodes
 
         # save thresholds
+        if ratios:
+            scale_thresholds(
+                country_name, ttdus, threshold_stations, pcodes_stations, ratios
+            )
+        load.save_pipeline_data("threshold", threshold_data, replace_country=True)
         threshold_station_data = StationDataSet(
             country=country_name,
             timestamp=datetime.today(),
@@ -285,6 +299,88 @@ def add_flood_thresholds(country):
         load.save_pipeline_data(
             "threshold-station", threshold_station_data, replace_country=True
         )
+
+
+def load_threshold_ratios(path: str) -> dict:
+    """Ratio per station code and return period, e.g. GloFAS v5 / v4 thresholds"""
+    df = pd.read_csv(path, dtype={"station_code": str})
+    ratios = {}
+    for _, row in df.iterrows():
+        ratios.setdefault(row["station_code"], {})[float(row["return_period"])] = float(
+            row["ratio"]
+        )
+    return ratios
+
+
+def scale_thresholds(
+    country_name: str,
+    admin_thresholds: list,
+    station_thresholds: dict,
+    pcodes_stations: dict,
+    ratios: dict,
+):
+    """Scale station and admin division thresholds in place by the threshold ratios.
+
+    A station without a ratio gets the country median; an admin division gets the median of its stations' ratios,
+    or the country median if no station maps to it.
+    """
+    country_ratios = [ratios[code] for code in station_thresholds if code in ratios]
+    if not country_ratios:
+        raise ValueError(f"No threshold ratios for any station of {country_name}")
+    country_median = {
+        rp: float(pd.Series([r[rp] for r in country_ratios]).median())
+        for rp in RETURN_PERIODS
+    }
+    missing = [code for code in station_thresholds if code not in ratios]
+    if missing:
+        print(
+            f"{country_name}: no ratios for stations {', '.join(missing)}; using the country median"
+        )
+
+    station_ratios = {
+        code: ratios.get(code, country_median) for code in station_thresholds
+    }
+    for code, thresholds in station_thresholds.items():
+        station_thresholds[code] = _scale(thresholds, station_ratios[code])
+
+    ratios_per_pcode = {}
+    for code, pcodes_per_level in pcodes_stations.items():
+        if code not in station_ratios:
+            continue
+        for adm_level, pcodes in pcodes_per_level.items():
+            for pcode in pcodes:
+                ratios_per_pcode.setdefault((int(adm_level), pcode), []).append(
+                    station_ratios[code]
+                )
+    for ttdu in admin_thresholds:
+        area_ratios = ratios_per_pcode.get((ttdu.adm_level, ttdu.pcode))
+        ratio = (
+            {
+                rp: float(pd.Series([r[rp] for r in area_ratios]).median())
+                for rp in RETURN_PERIODS
+            }
+            if area_ratios
+            else country_median
+        )
+        ttdu.thresholds = _scale(ttdu.thresholds, ratio)
+    print(
+        f"{country_name}: scaled thresholds of {len(station_thresholds)} stations and {len(admin_thresholds)} "
+        f"admin divisions ({len(ratios_per_pcode)} with a station); median 1.5-year ratio {country_median[1.5]:.2f}"
+    )
+
+
+def _scale(thresholds: list, ratio: dict) -> list:
+    return [
+        Threshold(
+            return_period=threshold["return_period"],
+            threshold_value=(
+                threshold["threshold_value"]
+                if threshold["threshold_value"] >= NO_THRESHOLD
+                else threshold["threshold_value"] * ratio[threshold["return_period"]]
+            ),
+        )
+        for threshold in thresholds
+    ]
 
 
 if __name__ == "__main__":
