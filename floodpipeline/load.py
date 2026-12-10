@@ -248,24 +248,46 @@ class Load:
                 file.write(str(logs) + "\n")
 
     def ibf_api_get_request(self, path, parameters=None):
+        """Get API data, retrying interrupted response bodies up to three times."""
         token = self.__ibf_api_authenticate()
         headers = {
             "Authorization": "Bearer " + token,
             "Accept": "*/*",
         }
-        session = requests.Session()
         retry = Retry(connect=3, backoff_factor=0.5)
         adapter = HTTPAdapter(max_retries=retry)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        r = session.get(
-            self.secrets.get_secret("IBF_API_URL") + path,
-            headers=headers,
-            params=parameters,
-        )
-        if r.status_code >= 400:
-            raise ValueError(f"Error in IBF API GET request: {r.status_code}, {r.text}")
-        return r.json()
+        with requests.Session() as session:
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            for attempt in range(4):
+                try:
+                    # Requests consumes the body outside the adapter's retry loop.
+                    r = session.get(
+                        self.secrets.get_secret("IBF_API_URL") + path,
+                        headers=headers,
+                        params=parameters,
+                    )
+                except requests.exceptions.ChunkedEncodingError:
+                    if attempt == 3:
+                        logging.error(
+                            f"IBF API GET %s: incomplete response after {attempt + 1} attempts",
+                            path,
+                        )
+                        raise
+                    delay = 0.5 * (2 ** attempt)
+                    logging.warning(
+                        "IBF API GET %s: incomplete response, retrying in %s seconds",
+                        path,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                with r:
+                    if r.status_code >= 400:
+                        raise ValueError(
+                            f"Error in IBF API GET request: {r.status_code}, {r.text}"
+                        )
+                    return r.json()
 
     def get_stations(self, country: str) -> list[dict]:
         """Get GloFAS stations from IBF app"""
